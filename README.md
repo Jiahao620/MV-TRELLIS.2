@@ -1,67 +1,14 @@
-![](assets/teaser.webp)
-
-# Native and Compact Structured Latents for 3D Generation
-
-<a href="https://arxiv.org/abs/2512.14692"><img src="https://img.shields.io/badge/Paper-Arxiv-b31b1b.svg" alt="Paper"></a>
-<a href="https://huggingface.co/microsoft/TRELLIS.2-4B"><img src="https://img.shields.io/badge/Hugging%20Face-Model-yellow" alt="Hugging Face"></a>
-<a href="https://huggingface.co/spaces/microsoft/TRELLIS.2"><img src="https://img.shields.io/badge/Hugging%20Face-Demo-blueviolet"></a>
-<a href="https://microsoft.github.io/TRELLIS.2"><img src="https://img.shields.io/badge/Project-Website-blue" alt="Project Page"></a>
-<a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green" alt="License"></a>
-
-https://github.com/user-attachments/assets/63b43a7e-acc7-4c81-a900-6da450527d8f
-
-*(Compressed version due to GitHub size limits. See the full-quality video on our project page!)*
-
-**TRELLIS.2** is a state-of-the-art large 3D generative model (4B parameters) designed for high-fidelity **image-to-3D** generation. It leverages a novel "field-free" sparse voxel structure termed **O-Voxel** to reconstruct and generate arbitrary 3D assets with complex topologies, sharp features, and full PBR materials.
-
-
-## ✨ Features
-
-### 1. High Quality, Resolution & Efficiency
-Our 4B-parameter model generates high-resolution fully textured assets with exceptional fidelity and efficiency using vanilla DiTs. It utilizes a Sparse 3D VAE with 16× spatial downsampling to encode assets into a compact latent space.
-
-| Resolution | Total Time* | Breakdown (Shape + Mat) |
-| :--- | :--- | :--- |
-| **512³** | **~3s** | 2s + 1s |
-| **1024³** | **~17s** | 10s + 7s |
-| **1536³** | **~60s** | 35s + 25s |
-
-<small>*Tested on NVIDIA H100 GPU.</small>
-
-### 2. Arbitrary Topology Handling
-The **O-Voxel** representation breaks the limits of iso-surface fields. It robustly handles complex structures without lossy conversion:
-*   ✅ **Open Surfaces** (e.g., clothing, leaves)
-*   ✅ **Non-manifold Geometry**
-*   ✅ **Internal Enclosed Structures**
-
-### 3. Rich Texture Modeling
-Beyond basic colors, TRELLIS.2 models arbitrary surface attributes including **Base Color, Roughness, Metallic, and Opacity**, enabling photorealistic rendering and transparency support.
-
-### 4. Minimalist Processing
-Data processing is streamlined for instant conversions that are fully **rendering-free** and **optimization-free**.
-*   **< 10s** (Single CPU): Textured Mesh → O-Voxel
-*   **< 100ms** (CUDA): O-Voxel → Textured Mesh
-
-
-## 🗺️ Roadmap
-
-- [x] Paper release
-- [x] Release image-to-3D inference code
-- [x] Release pretrained checkpoints (4B)
-- [x] Hugging Face Spaces demo
-- [x] Release shape-conditioned texture generation inference code
-- [x] Release training code
-
+# Muli-view TRELLIS.2
 
 ## 🛠️ Installation
 
 ### Prerequisites
 - **System**: The code is currently tested only on **Linux**.
-- **Hardware**: An NVIDIA GPU with at least 24GB of memory is necessary. The code has been verified on NVIDIA A100 and H100 GPUs.  
-- **Software**:   
-  - The [CUDA Toolkit](https://developer.nvidia.com/cuda-toolkit-archive) is needed to compile certain packages. Recommended version is 12.4.  
-  - [Conda](https://docs.anaconda.com/miniconda/install/#quick-command-line-install) is recommended for managing dependencies.  
-  - Python version 3.8 or higher is required. 
+- **Hardware**: An NVIDIA GPU with at least 24GB of memory is necessary. The code has been verified on NVIDIA A100 and H100 GPUs.
+- **Software**:
+  - The [CUDA Toolkit](https://developer.nvidia.com/cuda-toolkit-archive) is needed to compile certain packages. Recommended version is 12.4.
+  - [Conda](https://docs.anaconda.com/miniconda/install/#quick-command-line-install) is recommended for managing dependencies.
+  - Python version 3.8 or higher is required.
 
 ### Installation Steps
 1. Clone the repo:
@@ -71,15 +18,14 @@ Data processing is streamlined for instant conversions that are fully **renderin
     ```
 
 2. Install the dependencies:
-    
+
     **Before running the following command there are somethings to note:**
     - By adding `--new-env`, a new conda environment named `trellis2` will be created. If you want to use an existing conda environment, please remove this flag.
     - By default the `trellis2` environment will use pytorch 2.6.0 with CUDA 12.4. If you want to use a different version of CUDA, you can remove the `--new-env` flag and manually install the required dependencies. Refer to [PyTorch](https://pytorch.org/get-started/previous-versions/) for the installation command.
     - If you have multiple CUDA Toolkit versions installed, `CUDA_HOME` should be set to the correct version before running the command. For example, if you have CUDA Toolkit 12.4 and 13.0 installed, you can run `export CUDA_HOME=/usr/local/cuda-12.4` before running the command.
-    - By default, the code uses the `flash-attn` backend for attention. For GPUs do not support `flash-attn` (e.g., NVIDIA V100), you can install `xformers` manually and set the `ATTN_BACKEND` environment variable to `xformers` before running the code. See the [Minimal Example](#minimal-example) for more details.
+    - By default, the code uses the `flash-attn` backend for attention. For GPUs do not support `flash-attn` (e.g., NVIDIA V100), you can install `xformers` manually and set the `ATTN_BACKEND` environment variable to `xformers` before running the code.
     - The installation may take a while due to the large number of dependencies. Please be patient. If you encounter any issues, you can try to install the dependencies one by one, specifying one flag at a time.
-    - If you encounter any issues during the installation, feel free to open an issue or contact us.
-    
+
     Create a new conda environment named `trellis2` and install the dependencies:
     ```sh
     . ./setup.sh --new-env --basic --flash-attn --nvdiffrast --nvdiffrec --cumesh --o-voxel --flexgemm
@@ -99,6 +45,7 @@ Data processing is streamlined for instant conversions that are fully **renderin
         --nvdiffrec             Install nvdiffrec
     ```
 
+
 ## 📦 Pretrained Weights
 
 The pretrained model **TRELLIS.2-4B** is available on Hugging Face. Please refer to the model card there for more details.
@@ -110,11 +57,9 @@ The pretrained model **TRELLIS.2-4B** is available on Hugging Face. Please refer
 
 ## 🚀 Usage
 
-### 1. Image to 3D Generation
+### 1. Single-Image to 3D Generation
 
 #### Minimal Example
-
-Here is an [example](example.py) of how to use the pretrained models for 3D asset generation.
 
 ```python
 import os
@@ -167,168 +112,61 @@ glb = o_voxel.postprocess.to_glb(
 glb.export("sample.glb", extension_webp=True)
 ```
 
-Upon execution, the script generates the following files:
- - `sample.mp4`: A video visualizing the generated 3D asset with PBR materials and environmental lighting.
- - `sample.glb`: The extracted PBR-ready 3D asset in GLB format.
-
-**Note:** The `.glb` file is exported in `OPAQUE` mode by default. Although the alpha channel is preserved within the texture map, it is not active initially. To enable transparency, import the asset into your 3D software and manually connect the texture's alpha channel to the material's opacity or alpha input.
+**Note:** The `.glb` file is exported in `OPAQUE` mode by default. To enable transparency, import the asset into your 3D software and manually connect the texture's alpha channel to the material's opacity or alpha input.
 
 #### Web Demo
 
-[app.py](app.py) provides a simple web demo for image to 3D asset generation. you can run the demo with the following command:
 ```sh
 python app.py
 ```
 
-Then, you can access the demo at the address shown in the terminal.
 
-### 2. PBR Texture Generation
+### 2. Multi-Image to 3D Generation
 
-Please refer to the [example_texturing.py](example_texturing.py) for an example of how to generate PBR textures for a given 3D shape. Also, you can use the [app_texturing.py](app_texturing.py) to run a web demo for PBR texture generation.
+When multiple images of the same object are available (e.g., front, side, and back views), the `run_multi_image` API fuses all views into a single coherent 3D asset.
 
+#### Python API
 
-## 🏋️ Training
+```python
+from PIL import Image
+from trellis2.pipelines import Trellis2ImageTo3DPipeline
 
-We provide the full training codebase, enabling users to train **TRELLIS.2** from scratch or fine-tune it on custom datasets.
+pipeline = Trellis2ImageTo3DPipeline.from_pretrained("microsoft/TRELLIS.2-4B")
+pipeline.cuda()
 
-### 1. Data Preparation
+images = [
+    Image.open("view_front.png"),
+    Image.open("view_side.png"),
+    Image.open("view_back.png"),
+]
 
-Before training, raw 3D assets must be converted into the **O-Voxel** representation. This process includes mesh conversion, compact structured latent generation, and metadata preparation.
+mesh = pipeline.run_multi_image(
+    images,
+    strategy="average",          # fusion strategy (see below)
+    seed=42,
+    sparse_structure_sampler_params={"steps": 12, "guidance_strength": 7.5},
+    shape_slat_sampler_params={"steps": 25, "guidance_strength": 3.0},
+    tex_slat_sampler_params={"steps": 25, "guidance_strength": 3.0},
+)[0]
+```
 
-> 📂 **Please refer to [data_toolkit/README.md](data_toolkit/README.md) for detailed instructions on data preprocessing and dataset organization.**
+If only one image is provided, `run_multi_image` automatically falls back to the standard single-image `run()` pipeline.
 
-### 2. Running Training
+#### Fusion Strategies
 
-Training is managed through the `train.py` script, which accepts multiple command-line arguments to configure experiments:
+Four strategies are available via the `strategy` parameter:
 
-* `--config`: Path to the experiment configuration file.
-* `--output_dir`: Directory for training outputs.
-* `--load_dir`: Directory to load checkpoints from (defaults to `output_dir`).
-* `--ckpt`: Checkpoint step to resume from (defaults to the latest).
-* `--data_dir`: Dataset path or a JSON string specifying dataset locations.
-* `--auto_retry`: Number of automatic retries upon failure.
-* `--tryrun`: Perform a dry run without actual training.
-* `--profile`: Enable training profiling.
-* `--num_nodes`: Number of nodes for distributed training.
-* `--node_rank`: Rank of the current node.
-* `--num_gpus`: Number of GPUs per node (defaults to all available GPUs).
-* `--master_addr`: Master node address for distributed training.
-* `--master_port`: Port for distributed training communication.
+| Strategy | Description | Cost per Step |
+| :--- | :--- | :--- |
+| **`average`** | At every denoising step the model is evaluated once per image with full CFG, and the resulting `pred_x_prev` tensors are averaged. CFG rescale is applied per-image (slightly biased when `guidance_rescale > 0`). Empirically, the `average` strategy is stable. | N+1 passes |
+| **`average_right`** | Correct multi-image CFG (Product-of-Experts). 1 uncond + N cond forward passes; conditional velocities are **equally averaged**, then CFG (including rescale) is applied **once** on the average — fixing the per-image rescale bias of `average`. | N+1 passes |
+| **`weighted_average`** | Same as `average_right`, but each view is weighted by the **cosine similarity** of its mean DINOv3 token to the global mean token. Views closer to the multi-view consensus receive higher weight. | N+1 passes |
+| **`sequential`** | At denoising step *i*, uses `images[i % N]` as the condition. Each step sees only one view; coherence depends on step ordering. | 2 passes |
 
-
-### SC-VAE Training
-
-
-To train the shape SC-VAE, run:
+#### Multi-Image Web Demo
 
 ```sh
-python train.py \
-  --config configs/scvae/shape_vae_next_dc_f16c32_fp16.json \
-  --output_dir results/shape_vae_next_dc_f16c32_fp16 \
-  --data_dir "{\"ObjaverseXL_sketchfab\": {\"base\": \"datasets/ObjaverseXL_sketchfab\", \"mesh_dump\": \"datasets/ObjaverseXL_sketchfab/mesh_dumps\", \"dual_grid\": \"datasets/ObjaverseXL_sketchfab/dual_grid_256\", \"asset_stats\": \"datasets/ObjaverseXL_sketchfab/asset_stats\"}}"
+python app_mv.py
 ```
 
-This command trains the shape SC-VAE on the **Objaverse-XL** dataset using the `shape_vae_next_dc_f16c32_fp16.json` configuration. Training outputs will be saved to `results/shape_vae_next_dc_f16c32_fp16`.
-
-The dataset is specified as a JSON string, where each dataset entry includes:
-
-* `base`: Root directory of the dataset.
-* `mesh_dump`: Directory containing preprocessed mesh dumps.
-* `dual_grid`: Directory with precomputed dual-grid representations.
-* `asset_stats`: Directory containing precomputed asset statistics.
-
-To fine-tune the model at a higher resolution, use the `shape_vae_next_dc_f16c32_fp16_ft_512.json` configuration. Remember to update the `finetune_ckpt` field and adjust the dataset paths accordingly.
-
-
-To train the texture SC-VAE, run:
-
-```sh
-python train.py \
-  --config configs/scvae/tex_vae_next_dc_f16c32_fp16.json \
-  --output_dir results/tex_vae_next_dc_f16c32_fp16 \
-  --data_dir "{\"ObjaverseXL_sketchfab\": {\"base\": \"datasets/ObjaverseXL_sketchfab\", \"pbr_dump\": \"datasets/ObjaverseXL_sketchfab/pbr_dumps\", \"pbr_voxel\": \"datasets/ObjaverseXL_sketchfab/pbr_voxels_256\", \"asset_stats\": \"datasets/ObjaverseXL_sketchfab/asset_stats\"}}"
-```
-
-
-### Flow Model Training
-
-To train the sparse structure flow model, run:
-
-```sh
-python train.py \
-  --config configs/gen/ss_flow_img_dit_1_3B_64_bf16.json \
-  --output_dir results/ss_flow_img_dit_1_3B_64_bf16 \
-  --data_dir "{\"ObjaverseXL_sketchfab\": {\"base\": \"datasets/ObjaverseXL_sketchfab\", \"ss_latent\": \"datasets/ObjaverseXL_sketchfab/ss_latents/ss_enc_conv3d_16l8_fp16_64\", \"render_cond\": \"datasets/ObjaverseXL_sketchfab/renders_cond\"}}"
-```
-
-This command trains the sparse-structure flow model on the **Objaverse-XL** dataset using the specified configuration file. Outputs are saved to `results/ss_flow_img_dit_1_3B_64_bf16`.
-
-The dataset configuration includes:
-
-* `base`: Root dataset directory.
-* `ss_latent`: Directory containing precomputed sparse-structure latents.
-* `render_cond`: Directory containing conditional rendering images.
-
-
-The second- and third-stage flow models for shape and texture generation can be trained using the following configurations:
-
-* Shape flow: `slat_flow_img2shape_dit_1_3B_512_bf16.json`
-* Texture flow: `slat_flow_imgshape2tex_dit_1_3B_512_bf16.json`
-
-Example commands:
-
-```sh
-# Shape flow model
-python train.py \
-  --config configs/gen/slat_flow_img2shape_dit_1_3B_512_bf16.json \
-  --output_dir results/slat_flow_img2shape_dit_1_3B_512_bf16 \
-  --data_dir "{\"ObjaverseXL_sketchfab\": {\"base\": \"datasets/ObjaverseXL_sketchfab\", \"shape_latent\": \"datasets/ObjaverseXL_sketchfab/shape_latents/shape_enc_next_dc_f16c32_fp16_512\", \"render_cond\": \"datasets/ObjaverseXL_sketchfab/renders_cond\"}}"
-
-# Texture flow model
-python train.py \
-  --config configs/gen/slat_flow_imgshape2tex_dit_1_3B_512_bf16.json \
-  --output_dir results/slat_flow_imgshape2tex_dit_1_3B_512_bf16 \
-  --data_dir "{\"ObjaverseXL_sketchfab\": {\"base\": \"datasets/ObjaverseXL_sketchfab\", \"shape_latent\": \"datasets/ObjaverseXL_sketchfab/shape_latents/shape_enc_next_dc_f16c32_fp16_512\", \"pbr_latent\": \"datasets/ObjaverseXL_sketchfab/pbr_latents/tex_enc_next_dc_f16c32_fp16_512\", \"render_cond\": \"datasets/ObjaverseXL_sketchfab/renders_cond\"}}"
-```
-
-Higher-resolution fine-tuning can be performed by updating the `finetune_ckpt` field in the following configuration files and adjusting the dataset paths accordingly:
-
-* `slat_flow_img2shape_dit_1_3B_512_bf16_ft1024.json`
-* `slat_flow_imgshape2tex_dit_1_3B_512_bf16_ft1024.json`
-
-
-## 🧩 Related Packages
-
-TRELLIS.2 is built upon several specialized high-performance packages developed by our team:
-
-*   **[O-Voxel](o-voxel):** 
-    Core library handling the logic for converting between textured meshes and the O-Voxel representation, ensuring instant bidirectional transformation.
-*   **[FlexGEMM](https://github.com/JeffreyXiang/FlexGEMM):** 
-    Efficient sparse convolution implementation based on Triton, enabling rapid processing of sparse voxel structures.
-*   **[CuMesh](https://github.com/JeffreyXiang/CuMesh):** 
-    CUDA-accelerated mesh utilities used for high-speed post-processing, remeshing, decimation, and UV-unwrapping.
-
-
-## ⚖️ License
-
-This model and code are released under the **[MIT License](LICENSE)**.
-
-Please note that certain dependencies operate under separate license terms:
-
-- [**nvdiffrast**](https://github.com/NVlabs/nvdiffrast): Utilized for rendering generated 3D assets. This package is governed by its own [License](https://github.com/NVlabs/nvdiffrast/blob/main/LICENSE.txt).
-
-- [**nvdiffrec**](https://github.com/NVlabs/nvdiffrec): Implements the split-sum renderer for PBR materials. This package is governed by its own [License](https://github.com/NVlabs/nvdiffrec/blob/main/LICENSE.txt).
-
-## 📚 Citation
-
-If you find this model useful for your research, please cite our work:
-
-```bibtex
-@article{
-    xiang2025trellis2,
-    title={Native and Compact Structured Latents for 3D Generation},
-    author={Xiang, Jianfeng and Chen, Xiaoxue and Xu, Sicheng and Wang, Ruicheng and Lv, Zelong and Deng, Yu and Zhu, Hongyuan and Dong, Yue and Zhao, Hao and Yuan, Nicholas Jing and Yang, Jiaolong},
-    journal={Tech report},
-    year={2025}
-}
-```
+Upload 1–4 images of the same object and choose a fusion strategy from the radio buttons before clicking **Generate**.
