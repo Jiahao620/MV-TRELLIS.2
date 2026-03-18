@@ -1,8 +1,10 @@
 from typing import *
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import numpy as np
 from PIL import Image
+from tqdm import tqdm as _tqdm
 from .base import Pipeline
 from . import samplers, rembg
 from ..modules.sparse import SparseTensor
@@ -102,7 +104,10 @@ class Trellis2ImageTo3DPipeline(Pipeline):
         pipeline.tex_slat_normalization = args['tex_slat_normalization']
 
         pipeline.image_cond_model = getattr(image_feature_extractor, args['image_cond_model']['name'])(**args['image_cond_model']['args'])
-        pipeline.rembg_model = getattr(rembg, args['rembg_model']['name'])(**args['rembg_model']['args'])
+        # pipeline.rembg_model = getattr(rembg, args['rembg_model']['name'])(**args['rembg_model']['args'])
+        rembg_args = args['rembg_model']['args'].copy()
+        rembg_args['model_name'] = 'ZhengPeng7/BiRefNet'
+        pipeline.rembg_model = getattr(rembg, args['rembg_model']['name'])(**rembg_args)
         
         pipeline.low_vram = args.get('low_vram', True)
         pipeline.default_pipeline_type = args.get('default_pipeline_type', '1024_cascade')
@@ -485,6 +490,380 @@ class Trellis2ImageTo3DPipeline(Pipeline):
             )
         return out_mesh
     
+    def _multi_image_sample(
+        self,
+        sampler,
+        model,
+        noise,
+        conds: List[dict],
+        base_params: dict,
+        override_params: dict,
+        strategy: str = 'sequential',
+        verbose: bool = True,
+        tqdm_desc: str = "Sampling",
+        **extra_kwargs,
+    ):
+        """
+        Custom denoising loop that supports multiple conditioning images.
+
+        Strategy 'sequential': at each denoising step i, use conds[i % N] as the condition.
+        Strategy 'average':    at each denoising step, run the model once per image and
+                               average the resulting pred_x_prev tensors.
+
+        Args:
+            sampler:         The sampler instance (FlowEulerCfgSampler, etc.).
+            model:           The flow model.
+            noise:           Initial noise (dense torch.Tensor or SparseTensor).
+            conds:           List of per-image condition dicts {'cond': ..., 'neg_cond': ...}.
+            base_params:     Default sampler params from the pipeline config.
+            override_params: Per-call override params (e.g. from app sliders).
+            strategy:        'sequential' or 'average'.
+            extra_kwargs:    Extra kwargs forwarded to sample_once (e.g. concat_cond).
+        """
+        all_params = {**base_params, **override_params}
+        steps = all_params.pop('steps', 50)
+        rescale_t = all_params.pop('rescale_t', 1.0)
+
+        t_seq = np.linspace(1, 0, steps + 1)
+        t_seq = rescale_t * t_seq / (1 + (rescale_t - 1) * t_seq)
+        t_pairs = [(float(t_seq[i]), float(t_seq[i + 1])) for i in range(steps)]
+
+        sample = noise
+        n = len(conds)
+
+        # 对 average_right / weighted_average 策略，在循环前提取 CFG 参数并计算权重
+        # CFG 专属 key，不应透传给底层原始模型
+        _CFG_KEYS = {'guidance_strength', 'guidance_rescale', 'guidance_interval'}
+
+        if strategy in ('average_right', 'weighted_average'):
+            guidance_strength = all_params.get('guidance_strength', 3.0)
+            guidance_rescale  = all_params.get('guidance_rescale', 0.0)
+            neg_cond          = conds[0]['neg_cond']
+            # 去掉 CFG 专属参数，剩余部分透传给原始模型
+            raw_kw = {k: v for k, v in all_params.items() if k not in _CFG_KEYS}
+
+            if strategy == 'average_right':
+                # 均等权重
+                w = torch.full((n,), 1.0 / n)
+            else:  # 'weighted_average'
+                # 用各图像平均 token 与全局均值的余弦相似度作为权重
+                # 与"共识"越一致的视角权重越高
+                tokens = torch.cat(
+                    [c['cond'].mean(dim=1) for c in conds], dim=0
+                )  # (N, D)
+                mean_tok = tokens.mean(dim=0, keepdim=True)  # (1, D)
+                sims = F.cosine_similarity(
+                    tokens, mean_tok.expand_as(tokens), dim=1
+                )  # (N,)
+                w = F.softmax(sims, dim=0)
+
+        for step_idx, (t, t_prev) in enumerate(_tqdm(t_pairs, desc=tqdm_desc, disable=not verbose)):
+            if strategy == 'sequential':
+                c = conds[step_idx % n]
+                out = sampler.sample_once(
+                    model, sample, t, t_prev,
+                    c['cond'],
+                    neg_cond=c['neg_cond'],
+                    **all_params,
+                    **extra_kwargs,
+                )
+                sample = out.pred_x_prev
+
+            elif strategy == 'average':
+                x_prevs = []
+                for c in conds:
+                    out = sampler.sample_once(
+                        model, sample, t, t_prev,
+                        c['cond'],
+                        neg_cond=c['neg_cond'],
+                        **all_params,
+                        **extra_kwargs,
+                    )
+                    x_prevs.append(out.pred_x_prev)
+                if isinstance(x_prevs[0], SparseTensor):
+                    avg_feats = torch.stack([x.feats for x in x_prevs]).mean(dim=0)
+                    sample = x_prevs[0].replace(avg_feats)
+                else:
+                    sample = torch.stack(x_prevs).mean(dim=0)
+
+            else:  # 'average_right' 或 'weighted_average'
+                dev = sample.feats.device if isinstance(sample, SparseTensor) else sample.device
+                wt = w.to(dev)
+
+                # 1次 uncond 调用 + N次 cond 调用（直接调用底层 FlowEulerSampler，绕过 CFG mixin）
+                v_neg = samplers.FlowEulerSampler._inference_model(
+                    sampler, model, sample, t, neg_cond, **raw_kw, **extra_kwargs
+                )
+                v_pos_list = [
+                    samplers.FlowEulerSampler._inference_model(
+                        sampler, model, sample, t, c['cond'], **raw_kw, **extra_kwargs
+                    )
+                    for c in conds
+                ]
+
+                # 加权平均各图像的条件 velocity
+                if isinstance(v_pos_list[0], SparseTensor):
+                    stacked = torch.stack([v.feats for v in v_pos_list], dim=0)  # (N, nnz, C)
+                    avg_feats = (wt[:, None, None] * stacked).sum(0)             # (nnz, C)
+                    v_pos_avg = v_pos_list[0].replace(avg_feats)
+                else:
+                    stacked = torch.stack(v_pos_list, dim=0)  # (N, B, C, ...)
+                    v_pos_avg = (wt.view(n, *([1] * (stacked.ndim - 1))) * stacked).sum(0)
+
+                # 对平均后的条件 velocity 统一应用一次 CFG
+                if guidance_strength == 1:
+                    v_final = v_pos_avg
+                elif guidance_strength == 0:
+                    v_final = v_neg
+                else:
+                    v_final = guidance_strength * v_pos_avg + (1.0 - guidance_strength) * v_neg
+
+                    # CFG rescale：基于平均后的 pred_pos 计算 std（修正旧实现按单图计算的问题）
+                    if guidance_rescale > 0:
+                        x_0_pos = sampler._pred_to_xstart(sample, t, v_pos_avg)
+                        x_0_cfg = sampler._pred_to_xstart(sample, t, v_final)
+                        std_pos = x_0_pos.std(dim=list(range(1, x_0_pos.ndim)), keepdim=True)
+                        std_cfg = x_0_cfg.std(dim=list(range(1, x_0_cfg.ndim)), keepdim=True)
+                        x_0_rescaled = x_0_cfg * (std_pos / std_cfg)
+                        x_0 = guidance_rescale * x_0_rescaled + (1.0 - guidance_rescale) * x_0_cfg
+                        v_final = sampler._xstart_to_pred(sample, t, x_0)
+
+                # Euler 步
+                sample = sample - (t - t_prev) * v_final
+
+        return sample
+
+    @torch.no_grad()
+    def run_multi_image(
+        self,
+        images: List[Image.Image],
+        strategy: str = 'sequential',
+        num_samples: int = 1,
+        seed: int = 42,
+        sparse_structure_sampler_params: dict = {},
+        shape_slat_sampler_params: dict = {},
+        tex_slat_sampler_params: dict = {},
+        preprocess_image: bool = True,
+        return_latent: bool = False,
+        pipeline_type: Optional[str] = None,
+        max_num_tokens: int = 49152,
+    ) -> List[MeshWithVoxel]:
+        """
+        Run the pipeline conditioned on multiple images of the same object.
+
+        Four fusion strategies are supported:
+
+        * ``'sequential'``: at denoising step *i*, the image ``images[i % N]`` is used as
+          the condition.  Each step sees only one view.
+
+        * ``'average'``: at every denoising step the model is evaluated once per image and
+          the resulting ``pred_x_prev`` tensors are averaged.  N× more expensive per step.
+
+        * ``'average_right'``: correct multi-image CFG (Product-of-Experts).  1 uncond call
+          + N cond calls; conditional velocities are equally averaged then CFG (including
+          rescale) is applied *once* on the average — fixing the per-image rescale bias of
+          ``'average'``.  Same cost as ``'average'`` (N+1 forward passes).
+
+        * ``'weighted_average'``: same as ``'average_right'`` but images are weighted by the
+          cosine similarity of their mean DINOv3 token to the global mean token — views
+          closer to the multi-view consensus receive higher weight.
+
+        Args:
+            images:   One or more images of the same object (raw or pre-processed).
+            strategy: ``'sequential'`` | ``'average'`` | ``'average_right'`` | ``'weighted_average'``.
+            (remaining args identical to :meth:`run`)
+        """
+        assert strategy in ('sequential', 'average', 'average_right', 'weighted_average'), \
+            f"Unknown strategy '{strategy}'. Choose 'sequential', 'average', 'average_right', or 'weighted_average'."
+        assert len(images) > 0, "At least one image is required."
+
+        # If only a single image is provided fall back to the standard pipeline.
+        if len(images) == 1:
+            return self.run(
+                images[0], num_samples, seed,
+                sparse_structure_sampler_params,
+                shape_slat_sampler_params,
+                tex_slat_sampler_params,
+                preprocess_image, return_latent, pipeline_type, max_num_tokens,
+            )
+
+        # ── Pipeline-type validation (mirrors run()) ──────────────────────────
+        pipeline_type = pipeline_type or self.default_pipeline_type
+        if pipeline_type == '512':
+            assert 'shape_slat_flow_model_512' in self.models
+            assert 'tex_slat_flow_model_512' in self.models
+        elif pipeline_type == '1024':
+            assert 'shape_slat_flow_model_1024' in self.models
+            assert 'tex_slat_flow_model_1024' in self.models
+        elif pipeline_type == '1024_cascade':
+            assert 'shape_slat_flow_model_512' in self.models
+            assert 'shape_slat_flow_model_1024' in self.models
+            assert 'tex_slat_flow_model_1024' in self.models
+        elif pipeline_type == '1536_cascade':
+            assert 'shape_slat_flow_model_512' in self.models
+            assert 'shape_slat_flow_model_1024' in self.models
+            assert 'tex_slat_flow_model_1024' in self.models
+        else:
+            raise ValueError(f"Invalid pipeline type: {pipeline_type}")
+
+        # ── Preprocessing ─────────────────────────────────────────────────────
+        if preprocess_image:
+            images = [self.preprocess_image(img) for img in images]
+        torch.manual_seed(seed)
+
+        # ── Per-image conditioning ────────────────────────────────────────────
+        conds_512 = [self.get_cond([img], 512) for img in images]
+        conds_1024 = [self.get_cond([img], 1024) for img in images] \
+            if pipeline_type != '512' else None
+
+        # ── Normalization constants ───────────────────────────────────────────
+        std_shape  = torch.tensor(self.shape_slat_normalization['std'])[None]
+        mean_shape = torch.tensor(self.shape_slat_normalization['mean'])[None]
+        std_tex    = torch.tensor(self.tex_slat_normalization['std'])[None]
+        mean_tex   = torch.tensor(self.tex_slat_normalization['mean'])[None]
+
+        # ── Stage 1: Sparse Structure ─────────────────────────────────────────
+        ss_res = {'512': 32, '1024': 64, '1024_cascade': 32, '1536_cascade': 32}[pipeline_type]
+        flow_model_ss = self.models['sparse_structure_flow_model']
+        noise = torch.randn(
+            num_samples, flow_model_ss.in_channels,
+            flow_model_ss.resolution, flow_model_ss.resolution, flow_model_ss.resolution,
+        ).to(self.device)
+        if self.low_vram:
+            flow_model_ss.to(self.device)
+        z_s = self._multi_image_sample(
+            self.sparse_structure_sampler, flow_model_ss, noise,
+            conds_512, self.sparse_structure_sampler_params, sparse_structure_sampler_params,
+            strategy=strategy, verbose=True, tqdm_desc="Sampling sparse structure",
+        )
+        if self.low_vram:
+            flow_model_ss.cpu()
+
+        decoder_ss = self.models['sparse_structure_decoder']
+        if self.low_vram:
+            decoder_ss.to(self.device)
+        decoded = decoder_ss(z_s) > 0
+        if self.low_vram:
+            decoder_ss.cpu()
+        if ss_res != decoded.shape[2]:
+            ratio = decoded.shape[2] // ss_res
+            decoded = torch.nn.functional.max_pool3d(decoded.float(), ratio, ratio, 0) > 0.5
+        coords = torch.argwhere(decoded)[:, [0, 2, 3, 4]].int()
+
+        # ── Stages 2 & 3: Shape SLat + Texture SLat ──────────────────────────
+        def _sample_shape(fm, conds, tqdm_desc):
+            noise_slat = SparseTensor(
+                feats=torch.randn(coords.shape[0], fm.in_channels).to(self.device),
+                coords=coords,
+            )
+            if self.low_vram:
+                fm.to(self.device)
+            slat = self._multi_image_sample(
+                self.shape_slat_sampler, fm, noise_slat,
+                conds, self.shape_slat_sampler_params, shape_slat_sampler_params,
+                strategy=strategy, verbose=True, tqdm_desc=tqdm_desc,
+            )
+            if self.low_vram:
+                fm.cpu()
+            return slat * std_shape.to(slat.device) + mean_shape.to(slat.device)
+
+        def _sample_tex(fm, conds, shape_slat):
+            s_norm = (shape_slat - mean_shape.to(shape_slat.device)) / std_shape.to(shape_slat.device)
+            in_ch = fm.in_channels if isinstance(fm, nn.Module) else fm[0].in_channels
+            noise_tex = s_norm.replace(
+                feats=torch.randn(s_norm.coords.shape[0], in_ch - s_norm.feats.shape[1]).to(self.device)
+            )
+            if self.low_vram:
+                fm.to(self.device)
+            slat = self._multi_image_sample(
+                self.tex_slat_sampler, fm, noise_tex,
+                conds, self.tex_slat_sampler_params, tex_slat_sampler_params,
+                strategy=strategy, verbose=True, tqdm_desc="Sampling texture SLat",
+                concat_cond=s_norm,
+            )
+            if self.low_vram:
+                fm.cpu()
+            return slat * std_tex.to(slat.device) + mean_tex.to(slat.device)
+
+        if pipeline_type == '512':
+            shape_slat = _sample_shape(self.models['shape_slat_flow_model_512'], conds_512, "Sampling shape SLat")
+            tex_slat   = _sample_tex(self.models['tex_slat_flow_model_512'], conds_512, shape_slat)
+            res = 512
+
+        elif pipeline_type == '1024':
+            shape_slat = _sample_shape(self.models['shape_slat_flow_model_1024'], conds_1024, "Sampling shape SLat")
+            tex_slat   = _sample_tex(self.models['tex_slat_flow_model_1024'], conds_1024, shape_slat)
+            res = 1024
+
+        elif pipeline_type in ('1024_cascade', '1536_cascade'):
+            target_res = 1024 if pipeline_type == '1024_cascade' else 1536
+
+            # LR shape slat
+            fm_lr = self.models['shape_slat_flow_model_512']
+            noise_lr = SparseTensor(
+                feats=torch.randn(coords.shape[0], fm_lr.in_channels).to(self.device),
+                coords=coords,
+            )
+            if self.low_vram:
+                fm_lr.to(self.device)
+            slat_lr = self._multi_image_sample(
+                self.shape_slat_sampler, fm_lr, noise_lr,
+                conds_512, self.shape_slat_sampler_params, shape_slat_sampler_params,
+                strategy=strategy, verbose=True, tqdm_desc="Sampling shape SLat (LR)",
+            )
+            if self.low_vram:
+                fm_lr.cpu()
+            slat_lr = slat_lr * std_shape.to(slat_lr.device) + mean_shape.to(slat_lr.device)
+
+            # Upsample
+            if self.low_vram:
+                self.models['shape_slat_decoder'].to(self.device)
+                self.models['shape_slat_decoder'].low_vram = True
+            hr_coords_raw = self.models['shape_slat_decoder'].upsample(slat_lr, upsample_times=4)
+            if self.low_vram:
+                self.models['shape_slat_decoder'].cpu()
+                self.models['shape_slat_decoder'].low_vram = False
+
+            hr_resolution = target_res
+            while True:
+                quant_coords = torch.cat([
+                    hr_coords_raw[:, :1],
+                    ((hr_coords_raw[:, 1:] + 0.5) / 512 * (hr_resolution // 16)).int(),
+                ], dim=1)
+                hr_c = quant_coords.unique(dim=0)
+                if hr_c.shape[0] < max_num_tokens or hr_resolution == 1024:
+                    if hr_resolution != target_res:
+                        print(f"Due to the limited number of tokens, the resolution is reduced to {hr_resolution}.")
+                    break
+                hr_resolution -= 128
+
+            # HR shape slat
+            fm_hr = self.models['shape_slat_flow_model_1024']
+            noise_hr = SparseTensor(
+                feats=torch.randn(hr_c.shape[0], fm_hr.in_channels).to(self.device),
+                coords=hr_c,
+            )
+            if self.low_vram:
+                fm_hr.to(self.device)
+            shape_slat = self._multi_image_sample(
+                self.shape_slat_sampler, fm_hr, noise_hr,
+                conds_1024, self.shape_slat_sampler_params, shape_slat_sampler_params,
+                strategy=strategy, verbose=True, tqdm_desc="Sampling shape SLat (HR)",
+            )
+            if self.low_vram:
+                fm_hr.cpu()
+            shape_slat = shape_slat * std_shape.to(shape_slat.device) + mean_shape.to(shape_slat.device)
+            res = hr_resolution
+
+            tex_slat = _sample_tex(self.models['tex_slat_flow_model_1024'], conds_1024, shape_slat)
+
+        torch.cuda.empty_cache()
+        out_mesh = self.decode_latent(shape_slat, tex_slat, res)
+        if return_latent:
+            return out_mesh, (shape_slat, tex_slat, res)
+        else:
+            return out_mesh
+
     @torch.no_grad()
     def run(
         self,

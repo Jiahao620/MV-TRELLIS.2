@@ -3,6 +3,7 @@ import gradio as gr
 import os
 os.environ['OPENCV_IO_ENABLE_OPENEXR'] = '1'
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+# os.environ['ATTN_BACKEND'] = 'sdpa'
 from datetime import datetime
 import shutil
 import cv2
@@ -642,4 +643,4 @@ if __name__ == "__main__":
         )),
     }
     
-    demo.launch(css=css, head=head)
+    demo.launch(css=css, head=head, share=True)

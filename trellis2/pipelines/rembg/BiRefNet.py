@@ -10,7 +10,8 @@ class BiRefNet:
         self.model = AutoModelForImageSegmentation.from_pretrained(
             model_name, trust_remote_code=True
         )
-        self.model.eval()
+        # self.model.eval()
+        self.model.eval().float()
         self.transform_image = transforms.Compose(
             [
                 transforms.Resize((1024, 1024)),
