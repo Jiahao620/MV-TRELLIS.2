@@ -568,8 +568,8 @@ with gr.Blocks(delete_cache=(600, 600)) as demo:
                 file_types=["image"],
             )
             multi_image_strategy = gr.Radio(
-                choices=["sequential", "average", "average_right", "weighted_average"],
-                value="average",
+                choices=["average_right", "weighted_average", "sequential", "average", "adaptive_guidance_weight", "fixed_guidance_rescale"],
+                value="adaptive_guidance_weight",
                 label="Multi-image fusion strategy",
                 info=(
                     "average_right: correct multi-image CFG — 1 uncond + N cond calls, CFG applied once on averaged velocity (recommended)  |  "

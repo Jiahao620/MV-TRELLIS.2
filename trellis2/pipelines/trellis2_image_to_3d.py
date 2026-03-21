@@ -6,7 +6,7 @@ import numpy as np
 from PIL import Image
 from tqdm import tqdm as _tqdm
 from .base import Pipeline
-from . import samplers, rembg
+from . import samplers
 from ..modules.sparse import SparseTensor
 from ..modules import image_feature_extractor
 from ..representations import Mesh, MeshWithVoxel
@@ -104,10 +104,10 @@ class Trellis2ImageTo3DPipeline(Pipeline):
         pipeline.tex_slat_normalization = args['tex_slat_normalization']
 
         pipeline.image_cond_model = getattr(image_feature_extractor, args['image_cond_model']['name'])(**args['image_cond_model']['args'])
-        # pipeline.rembg_model = getattr(rembg, args['rembg_model']['name'])(**args['rembg_model']['args'])
+        from . import rembg as _rembg
         rembg_args = args['rembg_model']['args'].copy()
         rembg_args['model_name'] = 'ZhengPeng7/BiRefNet'
-        pipeline.rembg_model = getattr(rembg, args['rembg_model']['name'])(**rembg_args)
+        pipeline.rembg_model = getattr(_rembg, args['rembg_model']['name'])(**rembg_args)
         
         pipeline.low_vram = args.get('low_vram', True)
         pipeline.default_pipeline_type = args.get('default_pipeline_type', '1024_cascade')
@@ -531,31 +531,23 @@ class Trellis2ImageTo3DPipeline(Pipeline):
         sample = noise
         n = len(conds)
 
-        # 对 average_right / weighted_average 策略，在循环前提取 CFG 参数并计算权重
-        # CFG 专属 key，不应透传给底层原始模型
+        # 对 average_right / weighted_average / adaptive_guidance_weight / fixed_guidance_rescale 策略，
+        # 在循环前提取 CFG 参数。CFG 专属 key 不应透传给底层原始模型。
         _CFG_KEYS = {'guidance_strength', 'guidance_rescale', 'guidance_interval'}
 
-        if strategy in ('average_right', 'weighted_average'):
+        if strategy in ('average_right', 'weighted_average', 'adaptive_guidance_weight', 'fixed_guidance_rescale'):
             guidance_strength = all_params.get('guidance_strength', 3.0)
             guidance_rescale  = all_params.get('guidance_rescale', 0.0)
+            guidance_interval = all_params.get('guidance_interval', (0.0, 1.0))
             neg_cond          = conds[0]['neg_cond']
             # 去掉 CFG 专属参数，剩余部分透传给原始模型
             raw_kw = {k: v for k, v in all_params.items() if k not in _CFG_KEYS}
 
             if strategy == 'average_right':
-                # 均等权重
+                # 均等权重（在循环外预计算，循环内直接用）
                 w = torch.full((n,), 1.0 / n)
-            else:  # 'weighted_average'
-                # 用各图像平均 token 与全局均值的余弦相似度作为权重
-                # 与"共识"越一致的视角权重越高
-                tokens = torch.cat(
-                    [c['cond'].mean(dim=1) for c in conds], dim=0
-                )  # (N, D)
-                mean_tok = tokens.mean(dim=0, keepdim=True)  # (1, D)
-                sims = F.cosine_similarity(
-                    tokens, mean_tok.expand_as(tokens), dim=1
-                )  # (N,)
-                w = F.softmax(sims, dim=0)
+            # 'weighted_average' / 'adaptive_guidance_weight':
+            # 权重在每个去噪步骤内按 token 动态计算，此处无需预计算
 
         for step_idx, (t, t_prev) in enumerate(_tqdm(t_pairs, desc=tqdm_desc, disable=not verbose)):
             if strategy == 'sequential':
@@ -586,9 +578,9 @@ class Trellis2ImageTo3DPipeline(Pipeline):
                 else:
                     sample = torch.stack(x_prevs).mean(dim=0)
 
-            else:  # 'average_right' 或 'weighted_average'
+            else:  # 'average_right' | 'weighted_average' | 'adaptive_guidance_weight' | 'fixed_guidance_rescale'
                 dev = sample.feats.device if isinstance(sample, SparseTensor) else sample.device
-                wt = w.to(dev)
+                v_final = None  # may be set directly by 'fixed_guidance_rescale'
 
                 # 1次 uncond 调用 + N次 cond 调用（直接调用底层 FlowEulerSampler，绕过 CFG mixin）
                 v_neg = samplers.FlowEulerSampler._inference_model(
@@ -601,32 +593,141 @@ class Trellis2ImageTo3DPipeline(Pipeline):
                     for c in conds
                 ]
 
-                # 加权平均各图像的条件 velocity
-                if isinstance(v_pos_list[0], SparseTensor):
-                    stacked = torch.stack([v.feats for v in v_pos_list], dim=0)  # (N, nnz, C)
-                    avg_feats = (wt[:, None, None] * stacked).sum(0)             # (nnz, C)
-                    v_pos_avg = v_pos_list[0].replace(avg_feats)
-                else:
-                    stacked = torch.stack(v_pos_list, dim=0)  # (N, B, C, ...)
-                    v_pos_avg = (wt.view(n, *([1] * (stacked.ndim - 1))) * stacked).sum(0)
+                # 计算加权平均条件 velocity
+                if strategy == 'average_right':
+                    # 均等权重
+                    wt = w.to(dev)
+                    if isinstance(v_pos_list[0], SparseTensor):
+                        stacked   = torch.stack([v.feats for v in v_pos_list], dim=0)  # (N, nnz, C)
+                        avg_feats = (wt[:, None, None] * stacked).sum(0)               # (nnz, C)
+                        v_pos_avg = v_pos_list[0].replace(avg_feats)
+                    else:
+                        stacked   = torch.stack(v_pos_list, dim=0)                     # (N, B, C, ...)
+                        v_pos_avg = (wt.view(n, *([1] * (stacked.ndim - 1))) * stacked).sum(0)
 
-                # 对平均后的条件 velocity 统一应用一次 CFG
-                if guidance_strength == 1:
-                    v_final = v_pos_avg
-                elif guidance_strength == 0:
-                    v_final = v_neg
-                else:
-                    v_final = guidance_strength * v_pos_avg + (1.0 - guidance_strength) * v_neg
+                elif strategy == 'weighted_average':
+                    # Per-token velocity-deviation weights:
+                    # 各视角 velocity 偏离跨视角均值越小，该视角在该 token 上的权重越高。
+                    # 被遮挡或高光的视角在对应区域 velocity 偏差大，权重被局部压低。
+                    if isinstance(v_pos_list[0], SparseTensor):
+                        stacked   = torch.stack([v.feats for v in v_pos_list], dim=0)  # (N, nnz, C)
+                        mean_v    = stacked.mean(dim=0)                                # (nnz, C)
+                        dev_norm  = (stacked - mean_v[None]).norm(dim=2)               # (N, nnz)
+                        w_tok     = F.softmax(-dev_norm, dim=0)                        # (N, nnz)
+                        avg_feats = (w_tok[:, :, None] * stacked).sum(0)              # (nnz, C)
+                        v_pos_avg = v_pos_list[0].replace(avg_feats)
+                    else:
+                        stacked   = torch.stack(v_pos_list, dim=0)                    # (N, B, C, ...)
+                        mean_v    = stacked.mean(dim=0)                               # (B, C, ...)
+                        dev_norm  = (stacked - mean_v[None]).pow(2).sum(dim=2).sqrt() # (N, B, ...)
+                        w_tok     = F.softmax(-dev_norm, dim=0)                       # (N, B, ...)
+                        v_pos_avg = (w_tok.unsqueeze(2) * stacked).sum(0)             # (B, C, ...)
 
-                    # CFG rescale：基于平均后的 pred_pos 计算 std（修正旧实现按单图计算的问题）
-                    if guidance_rescale > 0:
-                        x_0_pos = sampler._pred_to_xstart(sample, t, v_pos_avg)
-                        x_0_cfg = sampler._pred_to_xstart(sample, t, v_final)
-                        std_pos = x_0_pos.std(dim=list(range(1, x_0_pos.ndim)), keepdim=True)
-                        std_cfg = x_0_cfg.std(dim=list(range(1, x_0_cfg.ndim)), keepdim=True)
-                        x_0_rescaled = x_0_cfg * (std_pos / std_cfg)
-                        x_0 = guidance_rescale * x_0_rescaled + (1.0 - guidance_rescale) * x_0_cfg
-                        v_final = sampler._xstart_to_pred(sample, t, x_0)
+                elif strategy == 'adaptive_guidance_weight':
+                    # Per-token guidance magnitude weights with t-adaptive temperature.
+                    #
+                    # 权重依据：|v_cond_i - v_uncond| 是模型对该 token 在视角 i 下的置信度代理。
+                    # 若视角 i 可见该区域，模型给出强烈的条件偏移（幅度大）→ 权重高；
+                    # 若视角 i 遮挡该区域，模型退回 uncond（幅度小）→ 权重低。
+                    # 不依赖跨视角均值，因此不受 outlier 视角污染。
+                    #
+                    # 温度 τ = t（当前噪声水平）：
+                    #   t ≈ 1（早期步）→ 高温 → 权重趋于均等，稳定全局结构；
+                    #   t ≈ 0（晚期步）→ 低温 → 权重向高 magnitude 视角集中，精化局部细节。
+                    if isinstance(v_pos_list[0], SparseTensor):
+                        stacked   = torch.stack([v.feats for v in v_pos_list], dim=0)  # (N, nnz, C)
+                        v_neg_f   = v_neg.feats                                        # (nnz, C)
+                        mag       = (stacked - v_neg_f[None]).norm(dim=2)              # (N, nnz)
+                        w_tok     = F.softmax(mag / (t + 1e-3), dim=0)                # (N, nnz)
+                        avg_feats = (w_tok[:, :, None] * stacked).sum(0)              # (nnz, C)
+                        v_pos_avg = v_pos_list[0].replace(avg_feats)
+                    else:
+                        stacked   = torch.stack(v_pos_list, dim=0)                    # (N, B, C, ...)
+                        mag       = (stacked - v_neg[None]).pow(2).sum(dim=2).sqrt()  # (N, B, ...)
+                        w_tok     = F.softmax(mag / (t + 1e-3), dim=0)               # (N, B, ...)
+                        v_pos_avg = (w_tok.unsqueeze(2) * stacked).sum(0)             # (B, C, ...)
+
+                else:  # 'fixed_guidance_rescale'
+                    # Theoretically correct PoE with per-view guidance rescale.
+                    #
+                    # 'average_right' + rescale 的问题：先对各视角 cond velocity 取平均，再计算
+                    # std(x_0_avg) 作为 rescale 参考。当视角之间不一致时，平均会抹平差异，导致
+                    # std(x_0_avg) 远小于各视角自身的 std(x_0_cond_i)，从而使 rescale 修正量
+                    # 被低估（under-rescale），guidance 效果被削弱。
+                    #
+                    # 修正方案：对每个视角 i 独立执行 CFG（guidance_strength/N）+ rescale，
+                    # 以该视角自身的 cond 预测作为 std 参考，再将各视角的修正贡献叠加：
+                    #
+                    #   v_final = v_neg + Σ_i (v_i_rescaled - v_neg)
+                    #           = Σ_i v_i_rescaled - (N-1) * v_neg
+                    #
+                    # 当 guidance_rescale=0 或各视角完全一致时，退化为 'average_right'。
+                    guidance_strength = all_params.get('guidance_strength', 3.0) if guidance_interval[0] <= t <= guidance_interval[1] else 1.0
+                    if guidance_strength == 0:
+                        v_final = v_neg
+                    else:
+                        gs_per     = guidance_strength / n
+                        is_sparse  = isinstance(v_pos_list[0], SparseTensor)
+                        v_i_list   = []
+
+                        for v_cond_i in v_pos_list:
+                            # per-view CFG: 每个视角贡献 gs/N 的 guidance 强度
+                            if is_sparse:
+                                cfg_feats = gs_per * v_cond_i.feats + (1.0 - gs_per) * v_neg.feats
+                                v_cfg_i   = v_cond_i.replace(cfg_feats)
+                            else:
+                                v_cfg_i   = gs_per * v_cond_i + (1.0 - gs_per) * v_neg
+
+                            if guidance_rescale > 0:
+                                x0_cond_i = sampler._pred_to_xstart(sample, t, v_cond_i)
+                                x0_cfg_i  = sampler._pred_to_xstart(sample, t, v_cfg_i)
+
+                                if is_sparse:
+                                    # 用该视角自身 cond 预测的 std 作为修正参考（全局标量）
+                                    std_cond  = x0_cond_i.feats.std().clamp(min=1e-8)
+                                    std_cfg   = x0_cfg_i.feats.std().clamp(min=1e-8)
+                                    ratio     = (std_cond / std_cfg).clamp(max=2.0)
+                                    # x_0_i = gr * (x0_cfg * ratio) + (1-gr) * x0_cfg
+                                    #        = x0_cfg * (gr * ratio + 1 - gr)
+                                    x0_feats  = (guidance_rescale * ratio + (1.0 - guidance_rescale)) * x0_cfg_i.feats
+                                    x0_i      = x0_cfg_i.replace(x0_feats)
+                                else:
+                                    d         = list(range(1, x0_cond_i.ndim))
+                                    std_cond  = x0_cond_i.std(dim=d, keepdim=True).clamp(min=1e-8)
+                                    std_cfg   = x0_cfg_i.std(dim=d, keepdim=True).clamp(min=1e-8)
+                                    ratio     = (std_cond / std_cfg).clamp(max=2.0)
+                                    x0_i      = (guidance_rescale * ratio + (1.0 - guidance_rescale)) * x0_cfg_i
+
+                                v_i_list.append(sampler._xstart_to_pred(sample, t, x0_i))
+                            else:
+                                v_i_list.append(v_cfg_i)
+
+                        # PoE 聚合：v_final = Σ_i v_i - (N-1) * v_neg
+                        if is_sparse:
+                            sum_feats = torch.stack([v.feats for v in v_i_list], dim=0).sum(0)
+                            v_final   = v_i_list[0].replace(sum_feats - (n - 1) * v_neg.feats)
+                        else:
+                            v_final   = torch.stack(v_i_list, dim=0).sum(0) - (n - 1) * v_neg
+
+                # 对平均后的条件 velocity 统一应用一次 CFG（fixed_guidance_rescale 已直接设置 v_final，跳过）
+                if v_final is None:
+                    guidance_strength = all_params.get('guidance_strength', 3.0) if guidance_interval[0] <= t <= guidance_interval[1] else 1.0
+                    if guidance_strength == 1:
+                        v_final = v_pos_avg
+                    elif guidance_strength == 0:
+                        v_final = v_neg
+                    else:
+                        v_final = guidance_strength * v_pos_avg + (1.0 - guidance_strength) * v_neg
+
+                        # CFG rescale：基于平均后的 pred_pos 计算 std（修正旧实现按单图计算的问题）
+                        if guidance_rescale > 0:
+                            x_0_pos = sampler._pred_to_xstart(sample, t, v_pos_avg)
+                            x_0_cfg = sampler._pred_to_xstart(sample, t, v_final)
+                            std_pos = x_0_pos.std(dim=list(range(1, x_0_pos.ndim)), keepdim=True)
+                            std_cfg = x_0_cfg.std(dim=list(range(1, x_0_cfg.ndim)), keepdim=True)
+                            x_0_rescaled = x_0_cfg * (std_pos / std_cfg)
+                            x_0 = guidance_rescale * x_0_rescaled + (1.0 - guidance_rescale) * x_0_cfg
+                            v_final = sampler._xstart_to_pred(sample, t, x_0)
 
                 # Euler 步
                 sample = sample - (t - t_prev) * v_final
@@ -664,17 +765,50 @@ class Trellis2ImageTo3DPipeline(Pipeline):
           rescale) is applied *once* on the average — fixing the per-image rescale bias of
           ``'average'``.  Same cost as ``'average'`` (N+1 forward passes).
 
-        * ``'weighted_average'``: same as ``'average_right'`` but images are weighted by the
-          cosine similarity of their mean DINOv3 token to the global mean token — views
-          closer to the multi-view consensus receive higher weight.
+        * ``'weighted_average'``: same as ``'average_right'`` (1 uncond + N cond calls, CFG
+          applied once on the blend) but uses **per-token** weights computed dynamically at
+          every denoising step.  For each latent token, the L2 distance of each view's
+          velocity to the cross-view mean velocity is computed; views that deviate less
+          (agree with the consensus for that surface region) receive higher weight via
+          softmax(-deviation).  Views suffering from occlusion or specularity are suppressed
+          locally rather than globally, while well-observed regions are still smoothly blended.
+
+        * ``'adaptive_guidance_weight'``: same cost as ``'average_right'`` (1 uncond + N cond
+          calls).  For each latent token independently, the per-view weight is proportional to
+          the **guidance magnitude** ``‖v_cond_i − v_uncond‖`` at that token — a direct proxy
+          for how much the model "cares about" (i.e. can see) the corresponding surface region
+          given view *i*.  Occluded or specular views naturally produce small guidance signals
+          and are suppressed without relying on a cross-view mean that could itself be
+          corrupted by outlier views.  The softmax temperature is set to the current noise
+          level *t*: at early steps (t≈1) weights are nearly uniform for stable global
+          structure; at late steps (t≈0) the temperature sharpens to let the most confident
+          views dominate fine-detail refinement.
+
+        * ``'fixed_guidance_rescale'``: theoretically correct Product-of-Experts CFG with
+          **per-view independent rescale**.  ``'average_right'`` first averages the per-view
+          cond velocities and then applies guidance rescale once using ``std(x_0_avg)`` as the
+          reference — when views disagree this average suppresses variance, making the rescale
+          reference too small and under-correcting the guidance amplification.  This strategy
+          instead applies CFG (strength ``gs/N``) and rescale *independently* for each view,
+          using that view's own ``std(x_0_cond_i)`` as the reference, and then aggregates via
+          the PoE sum ``v_final = Σ_i v_i_rescaled − (N−1)·v_uncond``.  Degrades exactly to
+          ``'average_right'`` when ``guidance_rescale=0`` or all views agree.
 
         Args:
             images:   One or more images of the same object (raw or pre-processed).
-            strategy: ``'sequential'`` | ``'average'`` | ``'average_right'`` | ``'weighted_average'``.
+            strategy: ``'sequential'`` | ``'average'`` | ``'average_right'`` |
+                      ``'weighted_average'`` | ``'adaptive_guidance_weight'`` |
+                      ``'fixed_guidance_rescale'``.
             (remaining args identical to :meth:`run`)
         """
-        assert strategy in ('sequential', 'average', 'average_right', 'weighted_average'), \
-            f"Unknown strategy '{strategy}'. Choose 'sequential', 'average', 'average_right', or 'weighted_average'."
+        assert strategy in (
+            'sequential', 'average', 'average_right',
+            'weighted_average', 'adaptive_guidance_weight', 'fixed_guidance_rescale',
+        ), (
+            f"Unknown strategy '{strategy}'. Choose 'sequential', 'average', "
+            f"'average_right', 'weighted_average', 'adaptive_guidance_weight', "
+            f"or 'fixed_guidance_rescale'."
+        )
         assert len(images) > 0, "At least one image is required."
 
         # If only a single image is provided fall back to the standard pipeline.
