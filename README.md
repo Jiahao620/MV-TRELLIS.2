@@ -142,7 +142,7 @@ images = [
 
 mesh = pipeline.run_multi_image(
     images,
-    strategy="average",          # fusion strategy (see below)
+    strategy="adaptive_guidance_weight",          # fusion strategy (see below)
     seed=42,
     sparse_structure_sampler_params={"steps": 12, "guidance_strength": 7.5},
     shape_slat_sampler_params={"steps": 25, "guidance_strength": 3.0},
@@ -154,14 +154,20 @@ If only one image is provided, `run_multi_image` automatically falls back to the
 
 #### Fusion Strategies
 
-Four strategies are available via the `strategy` parameter:
+<details>
+<summary>Six strategies are available via the <code>strategy</code> parameter (Empirically, the `adaptive_guidance_weight` is the best choice) (click to expand)</summary>
 
-| Strategy | Description | Cost per Step |
-| :--- | :--- | :--- |
-| **`average`** | At every denoising step the model is evaluated once per image with full CFG, and the resulting `pred_x_prev` tensors are averaged. CFG rescale is applied per-image (slightly biased when `guidance_rescale > 0`). Empirically, the `average` strategy is stable. | N+1 passes |
-| **`average_right`** | Correct multi-image CFG (Product-of-Experts). 1 uncond + N cond forward passes; conditional velocities are **equally averaged**, then CFG (including rescale) is applied **once** on the average — fixing the per-image rescale bias of `average`. | N+1 passes |
-| **`weighted_average`** | Same as `average_right`, but each view is weighted by the **cosine similarity** of its mean DINOv3 token to the global mean token. Views closer to the multi-view consensus receive higher weight. | N+1 passes |
-| **`sequential`** | At denoising step *i*, uses `images[i % N]` as the condition. Each step sees only one view; coherence depends on step ordering. | 2 passes |
+| Strategy | Passes / Step | Description |
+| :--- | :---: | :--- |
+| **`sequential`** | 2 | At denoising step *i*, uses `images[i % N]` as the sole condition — the cheapest option. Each step sees only one view, so multi-view coherence relies on the cyclic ordering of images across steps. |
+| **`average`** | 2N | Runs full CFG independently for every image (1 uncond + 1 cond call **per view**), then averages the `pred_x_prev` tensors. Because CFG and its rescale are applied separately per image, a slight bias is introduced when `guidance_rescale > 0`. |
+| **`average_right`** | N+1 | Correct Product-of-Experts (PoE) multi-image CFG. One shared uncond call + N cond calls; conditional velocities are **equally averaged**, then CFG (including rescale) is applied **once** on the blended result — eliminating the per-image rescale bias of `average` while halving the forward-pass cost. |
+| **`weighted_average`** | N+1 | Same architecture as `average_right` (1 uncond + N cond, CFG once). At each denoising step, **per latent token**, the weight of view *i* is `softmax(−‖v_cond_i − mean_v‖)` where `mean_v` is the cross-view mean velocity. Views whose velocity deviates the least from the consensus receive higher weight, locally suppressing occluded or specular views without penalising them globally. |
+| **`adaptive_guidance_weight`** | N+1 | Same architecture as `average_right`. Per-token weight = **guidance magnitude** `‖v_cond_i − v_uncond‖` — a direct proxy for how strongly the model "sees" the corresponding surface region under view *i* (occluded/specular regions produce small guidance signals and are naturally down-weighted). A t-adaptive temperature is used: early steps (t≈1) → near-uniform weights for stable global structure; late steps (t≈0) → sharpened weights so the most confident views drive fine-detail refinement. |
+| **`fixed_guidance_rescale`** | N+1 | Theoretically correct PoE with **per-view independent rescale**. `average_right` computes the rescale reference from the *averaged* velocity, which under-estimates variance when views disagree. This strategy instead applies CFG at strength `gs/N` and rescale *independently* for each view (using each view's own `std(x0_cond_i)` as the reference), then combines via PoE: `v_final = Σᵢ v_i_rescaled − (N−1)·v_uncond`. Degrades exactly to `average_right` when `guidance_rescale=0` or all views agree. |
+
+</details>
+
 
 #### Multi-Image Web Demo
 
